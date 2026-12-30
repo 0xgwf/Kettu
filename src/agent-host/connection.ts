@@ -784,6 +784,8 @@ export interface SessionOptions {
   leaveOwnOut?: true
   /** Set for a session Kettu opens for itself, which no thread shows and nobody sees. */
   hidden?: HiddenPurpose
+  /** Keep a visible session in Kettu only, with no persistent Codex thread. */
+  codexEphemeral?: true
   /**
    * The user let the folder's own settings for this agent's harness apply, which the harness then
    * loads; without it, a harness Kettu can hold them for starts the session without them.

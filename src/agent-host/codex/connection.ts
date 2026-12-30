@@ -373,6 +373,7 @@ interface ThreadRecord {
   known: boolean
   /** Opened for Kettu itself and kept by nobody: an ephemeral thread. */
   hidden: boolean
+  ephemeral?: boolean // A visible routine thread can also have no rollout.
   prompted: boolean
   mapper: ThreadMapper
   running: Running | null
@@ -1614,6 +1615,7 @@ export class CodexConnection implements AgentConnection {
           ? additionalDirectories
           : (seen?.additionalDirectories ?? []),
     })
+    record.ephemeral = response.thread.ephemeral
     record.historyMode = response.thread.historyMode ?? seen?.historyMode
     record.usage = seen?.usage ?? null
     record.rolloutPath = response.thread.path ?? seen?.rolloutPath ?? null
@@ -1748,7 +1750,7 @@ export class CodexConnection implements AgentConnection {
             ...(initialModel ? { model: initialModel } : {}),
           }),
       ...developerInstructions(options),
-      ephemeral: hidden,
+      ephemeral: hidden || options.codexEphemeral === true,
       experimentalRawEvents: false,
     })
     const effectiveResponse = codexProvider?.model
@@ -3036,7 +3038,7 @@ export class CodexConnection implements AgentConnection {
 
   private hiddenRemoval(sessionId: string): 'none' | 'close' | 'delete' {
     const record = this.threads.get(sessionId)
-    if (record) return !record.hidden && record.prompted ? 'delete' : 'close'
+    if (record) return !record.hidden && !record.ephemeral && record.prompted ? 'delete' : 'close'
     return this.unregistered.get(sessionId) ?? 'none'
   }
 
@@ -4463,6 +4465,7 @@ export class CodexConnection implements AgentConnection {
    * `features.default_mode_request_user_input`.
    */
   private async followSkills(record: ThreadRecord): Promise<void> {
+    if (record.ephemeral) return // SkillLists.startTurn still excludes new roots.
     const staleSkills = this.skillLists.stale(record.id)
     const wantDefaultQuestions =
       record.opened !== undefined

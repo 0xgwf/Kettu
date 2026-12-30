@@ -50,6 +50,7 @@ const NOT_FORKED = [
   'archivedAt',
   'leftSubSessions',
   'routine',
+  'ephemeralId',
   'task',
   'stepAllowedPaths',
   'stepPathBase',

@@ -1201,7 +1201,7 @@ import {
   turnUsageOf,
 } from './sessions/plugin-sessions'
 import { ArchivedList } from './sessions/archived-list'
-import { noteMissingUpstream } from './sessions/missing-upstream'
+import { isEphemeralCodex, noteMissingUpstream, upstreamThreads } from './sessions/missing-upstream'
 import { CommandLists } from './sessions/command-lists'
 import { StreamedText } from './sessions/streamed-text'
 import {
@@ -2419,7 +2419,7 @@ export class SessionManager {
       handoffModeDeps: () => this.handoffModeDeps(),
       runLightTask: (...args) => this.runLightTask(...args),
       startCarried: (source, entries) =>
-        this.forkAntigravityCarried(source, entries, 'same', undefined, 'sideApart'),
+        this.forkWithHistory(source, entries, 'same', undefined, 'sideApart'),
     })
     this.sideQuestions = new SideQuestions({
       deps: this.deps,
@@ -11766,6 +11766,10 @@ export class SessionManager {
       computerUseEnabled === false || (reached && computerUseEnabled === true)
     const disableDefaultModeRequestUserInput = shouldDisableDefaultModeRequestUserInput(record)
     const liveForPerms = this.live.get(sessionId)
+    const routineHistory =
+      record.origin === 'routine' ||
+      (record.startedBy && this.records.get(record.startedBy)?.origin === 'routine') ||
+      isEphemeralCodex(record)
     const enforcePermissions =
       record.origin === 'routine' ||
       record.origin === 'task' ||
@@ -11825,6 +11829,7 @@ export class SessionManager {
       ...(this.wantsPromptSuggestions(record) ? { suggestions: true } : {}),
       ...(agySuggestRoute !== undefined ? { agySuggestRoute } : {}),
       ...(codexSuggestRoute !== undefined ? { codexSuggestRoute } : {}),
+      ...(harness === 'codex' && routineHistory ? { codexEphemeral: true } : {}),
       ...(harness === 'codex' &&
       !reached &&
       suggestMode === 'marker' &&
@@ -19639,7 +19644,9 @@ export class SessionManager {
     }
     const caps = runtime.init.capabilities
     const { connection } = runtime
-    const { acpSessionId } = live.record
+    const ephemeral = isEphemeralCodex(live.record)
+    if (ephemeral && live.unloadedStored) await recoverStoredThread(this.storedRecovery, live)
+    const acpSessionId = ephemeral ? '' : live.record.acpSessionId
     let projectPath: string
     try {
       projectPath = await this.cwdOf(live)
@@ -23495,6 +23502,7 @@ export class SessionManager {
     return (
       this.deps.outside !== undefined &&
       isSharedOutsideHarness(harnessOf(record.agentId)) &&
+      !isEphemeralCodex(record) &&
       record.origin === 'user' &&
       record.acpSessionId !== '' &&
       this.deps.agents.has(record.agentId)
@@ -23910,6 +23918,7 @@ export class SessionManager {
             : undefined,
         )
       : undefined
+    const ephemeral = isEphemeralCodex(record)
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
     const carry = record.carry
     const takeover = isTakeoverCarry(carry)
@@ -23925,8 +23934,10 @@ export class SessionManager {
     )
     // A released session is marked closed on the connection; what the agent sends before the
     // session attaches waits for it instead of being dropped.
-    if (record.acpSessionId !== '') connection.reopen(record.acpSessionId)
-    await this.refuseHeld(record.agentId, record.acpSessionId, record.configDir ?? null)
+    if (!ephemeral) {
+      if (record.acpSessionId !== '') connection.reopen(record.acpSessionId)
+      await this.refuseHeld(record.agentId, record.acpSessionId, record.configDir ?? null)
+    }
     let config: ConfigOption[]
     let modelLevels: Record<string, ConfigOption | null> | undefined
     let modelSpeeds: Record<string, ConfigOption | null> | undefined
@@ -23969,8 +23980,8 @@ export class SessionManager {
       this.stampConfig(record)
       ;({ config, modelLevels, modelSpeeds } = aside.setup)
       resumed = true
-    } else if (record.acpSessionId === '') {
-      // An agent taking the session over that never had it, or a carried fork awaiting its first turn.
+    } else if (record.acpSessionId === '' || ephemeral) {
+      // A takeover, carried fork or detached ephemeral thread needs a fresh session.
       let attach = await this.attachOptions(live.id, record, runtime, { freshPrefix: true })
       if (resumeFullAccess) attach = { ...attach, fullAccess: true }
       const initialMode = await resolveAttachInitialMode(attach)
@@ -25443,6 +25454,8 @@ export class SessionManager {
     sessionId: string,
     runtime?: AgentRuntime | null,
   ): void {
+    if (attach.codexEphemeral) record.ephemeralId = sessionId
+    else delete record.ephemeralId
     if (attach.systemPromptAppend) record.systemPromptSentTo = sessionId
     this.freezePromptPrefix(
       record,
@@ -25685,6 +25698,9 @@ export class SessionManager {
     }
     if (this.clearPromptPrefix(live.record) && this.records.get(live.id) === live.record) {
       this.saveIndex(live.id)
+    }
+    if (isEphemeralCodex(live.record)) {
+      live.record.carry ??= { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
     }
     live.record.acpSessionId = setup.sessionId
     this.sides.renewed(live.record)
@@ -27236,7 +27252,7 @@ export class SessionManager {
         earlier.push({
           agentId: from,
           // Role changes invalidate every prior native session's system prompt, so none may resume.
-          acpSessionId: isRoleHandoff ? '' : record.acpSessionId,
+          acpSessionId: isRoleHandoff || isEphemeralCodex(record) ? '' : record.acpSessionId,
           ...(record.configDir && !isRoleHandoff ? { configDir: record.configDir } : {}),
           provider: record.provider ? { ...record.provider } : null,
           ...this.sides.snapshotRead(record),
@@ -30183,6 +30199,10 @@ export class SessionManager {
       if (cut && (writer !== source.record.agentId || (beforeBoundary && !isAgy))) {
         return await this.forkToEarlier(source, cut.entries, writer, worktree, assertSourceStable)
       }
+      if (isEphemeralCodex(source.record)) {
+        const kept = cut?.entries ?? threadEntries(source.thread)
+        return await this.forkWithHistory(source, kept, worktree, assertSourceStable, null)
+      }
       if (cut && beforeBoundary && isAgy) {
         const runtime = await this.deps.agents.ensureReady(source.record.agentId)
         assertSourceStable()
@@ -30192,7 +30212,7 @@ export class SessionManager {
         const kept = carryNoticeId
           ? cut.entries.filter((entry) => entry.id !== carryNoticeId)
           : cut.entries
-        return await this.forkAntigravityCarried(source, kept, worktree, assertSourceStable)
+        return await this.forkWithHistory(source, kept, worktree, assertSourceStable)
       }
       // 若源会话本身是尚未发送首条消息的 Antigravity 历史点降级分叉（尚无后端 acpSessionId），
       // 直接基于其保留历史再次构造降级分叉，避免对空会话 ID 发起无效的 attach/fork。
@@ -30205,7 +30225,7 @@ export class SessionManager {
         const kept = (cut?.entries ?? threadEntries(source.thread)).filter(
           (entry) => entry.id !== carryNoticeId,
         )
-        return await this.forkAntigravityCarried(source, kept, worktree, assertSourceStable)
+        return await this.forkWithHistory(source, kept, worktree, assertSourceStable)
       }
       // Not every agent forks a session it does not have open, so a closed one attaches first.
       try {
@@ -30226,7 +30246,7 @@ export class SessionManager {
           const kept = carryNoticeId
             ? cut.entries.filter((entry) => entry.id !== carryNoticeId)
             : cut.entries
-          return await this.forkAntigravityCarried(source, kept, worktree, assertSourceStable)
+          return await this.forkWithHistory(source, kept, worktree, assertSourceStable)
         }
         if (!runtime.init.capabilities.forkAtMessage) {
           // Without a reply to name, the session menu's fork cannot say where a running turn starts.
@@ -30325,7 +30345,7 @@ export class SessionManager {
             const kept = carryNoticeId
               ? cut.entries.filter((entry) => entry.id !== carryNoticeId)
               : cut.entries
-            return await this.forkAntigravityCarried(source, kept, worktree, assertSourceStable)
+            return await this.forkWithHistory(source, kept, worktree, assertSourceStable)
           }
           throw agentError(error)
         }
@@ -30613,17 +30633,13 @@ export class SessionManager {
     return new HostError('agent_unavailable', t('session.cannotFork', { agent }))
   }
 
-  /**
-   * Antigravity 历史消息点分叉（以及不能分叉的智能体另开侧聊）的优雅降级实现：
-   * 保留截至指定回复的完整对话条目、附件 blob、工作树选项与模型/模式配置，
-   * 并在线程末尾标注上下文延续提示，待用户发送下一条消息时开启新会话并注入截断历史。
-   */
-  private async forkAntigravityCarried(
+  /** Fork locally when the agent cannot copy a thread or a particular reply. */
+  private async forkWithHistory(
     source: Live,
     entries: ThreadEntry[],
     worktree: 'new' | 'same',
     assertSourceStable?: () => void,
-    notice: 'forkCarried' | 'sideApart' = 'forkCarried',
+    notice: 'forkCarried' | 'sideApart' | null = 'forkCarried',
   ): Promise<SessionSummary> {
     const kept = entries.filter((entry) => entry.kind !== 'subagent')
     while (kept.length > 0 && isForkCarriedNotice(kept[kept.length - 1])) kept.pop()
@@ -30682,21 +30698,25 @@ export class SessionManager {
       live,
       isolated.map((entry): Patch => ({ op: 'entry.add', entry })),
     )
-    const noticeId = this.nextId(live)
-    this.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'notice',
-          id: noticeId,
-          severity: 'info',
-          title: t(`notice.${notice}.title`),
-          description: t(`notice.${notice}.description`),
-          after: agentEntryBefore(live.thread),
+    if (notice === null) {
+      record.carry = { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
+    } else {
+      const noticeId = this.nextId(live)
+      this.emit(live, [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'notice',
+            id: noticeId,
+            severity: 'info',
+            title: t(`notice.${notice}.title`),
+            description: t(`notice.${notice}.description`),
+            after: agentEntryBefore(live.thread),
+          },
         },
-      },
-    ])
-    record.carry = { entryId: `${FORK_CARRY_PREFIX}${noticeId}`, fromTurn: 1 }
+      ])
+      record.carry = { entryId: `${FORK_CARRY_PREFIX}${noticeId}`, fromTurn: 1 }
+    }
     this.update(live, {
       acpSessionId: '',
       config: source.thread.session.config,
@@ -35322,7 +35342,8 @@ export class SessionManager {
     let cut: RewoundSession = { sessionId: from }
     const skipDangling =
       options?.skipDanglingProvider === true && (await this.isDanglingProvider(record))
-    if (skipDangling) {
+    const ephemeral = isEphemeralCodex(record)
+    if (skipDangling || ephemeral) {
       cut = { sessionId: '' }
     } else if (from !== '') {
       const runtime = await this.deps.agents.ensureReady(record.agentId)
@@ -35481,6 +35502,7 @@ export class SessionManager {
       })
     }
     if (rewound.carry) record.carry = rewound.carry
+    else if (ephemeral) record.carry = { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
     delete record.rewound
     live.historyGeneration++
     live.setAside = null
@@ -35733,7 +35755,7 @@ export class SessionManager {
   private checkRewind(live: Live, connection: AgentConnection): void {
     const { record } = live
     const id = record.acpSessionId
-    if (id === '' || record.origin === 'subagent') return
+    if (id === '' || record.origin === 'subagent' || isEphemeralCodex(record)) return
     if (connection.canRewind && !record.noRewind) {
       void this.cwdOf(live)
         .then((cwd) => connection.canRewind!(id, cwd))
@@ -44884,11 +44906,7 @@ export class SessionManager {
     }[] = []
     for (const item of items) {
       if (item.origin === 'subagent') continue
-      const owned = [
-        { agentId: item.agentId, acpSessionId: item.acpSessionId },
-        ...(item.earlier ?? []),
-      ].filter((owner) => owner.acpSessionId !== '')
-      for (const { agentId, acpSessionId } of owned) {
+      for (const { agentId, acpSessionId } of upstreamThreads(item)) {
         if (!this.deps.agents.has(agentId) || this.deps.agents.isDisabled?.(agentId)) continue
         let runtime = this.deps.agents.runtime(agentId)
         if (
@@ -44968,14 +44986,9 @@ export class SessionManager {
   private upstreamTitleTargets(
     record: SessionRecord,
   ): { agentId: AgentId; acpSessionId: string }[] {
-    const owned = [
-      { agentId: record.agentId, acpSessionId: record.acpSessionId },
-      ...(record.earlier ?? []),
-    ]
     const seen = new Set<string>()
     const targets: { agentId: AgentId; acpSessionId: string }[] = []
-    for (const owner of owned) {
-      if (owner.acpSessionId === '') continue
+    for (const owner of upstreamThreads(record)) {
       if (!this.deps.agents.has(owner.agentId) || this.deps.agents.isDisabled?.(owner.agentId)) {
         continue
       }
@@ -45158,12 +45171,7 @@ export class SessionManager {
       const deletingAgents = new Set<AgentId>()
       for (const item of all) {
         if (item.origin === 'subagent') continue
-        // Every agent that had the session keeps a session of its own for it.
-        const owned = [
-          { agentId: item.agentId, acpSessionId: item.acpSessionId },
-          ...(item.earlier ?? []),
-        ].filter((owner) => owner.acpSessionId !== '')
-        for (const { agentId, acpSessionId } of owned) {
+        for (const { agentId, acpSessionId } of upstreamThreads(item)) {
           if (!this.deps.agents.has(agentId) || this.deps.agents.isDisabled?.(agentId)) continue
           try {
             const runtime = await this.deps.agents.ensureReady(agentId)

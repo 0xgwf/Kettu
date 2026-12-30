@@ -782,6 +782,36 @@ describe('sessions', () => {
     expect(server.sent('thread/resume')).toHaveLength(1)
   })
 
+  it('keeps a routine thread live across skill changes and closes it without deleting history', async () => {
+    const { server, connection } = await connect()
+    server.on('skills/extraRoots/set', () => ({}))
+    const { sessionId } = await connection.newSession('/project', {
+      codexEphemeral: true,
+      skillRoots: ['/kettu/a'],
+    })
+    connection.register(sessionId, threadTarget().target)
+    let turns = 0
+    server.on('turn/start', () => {
+      const id = `turn-${++turns}`
+      queueMicrotask(() =>
+        server.notify('turn/completed', { threadId: sessionId, turn: turn(id, 'completed') }),
+      )
+      return { turn: turn(id, 'inProgress') }
+    })
+    await connection.prompt(sessionId, [{ type: 'text', text: 'one' }])
+    await connection.newSession('/project', { skillRoots: ['/kettu/b'] })
+    await connection.prompt(sessionId, [{ type: 'text', text: 'two' }])
+    expect(server.sent('thread/unsubscribe')).toEqual([])
+    expect(server.sent('thread/resume')).toEqual([])
+    expect(server.sent('skills/extraRoots/set').slice(-2)).toEqual([
+      { extraRoots: ['/kettu/a'] },
+      { extraRoots: ['/kettu/a', '/kettu/b'] },
+    ])
+    await connection.removeHidden(sessionId, () => {})
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: sessionId }])
+    expect(server.sent('thread/delete')).toEqual([])
+  })
+
   it('leaves the user’s own servers and plugins out of a thread that asks for it, not the project’s', async () => {
     const { server, connection } = await connect()
     server.on('config/read', () => ({

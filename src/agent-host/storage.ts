@@ -658,6 +658,7 @@ export interface SessionRecord {
   id: string
   agentId: AgentId
   acpSessionId: string
+  ephemeralId?: string // The Codex thread whose history only Kettu stores.
   projectPath: string
   drivePath?: string
   /** 标记该会话属于无项目（Scratch）会话，便于自定义根目录变更或重启后持续兼容识别。 */
@@ -2137,6 +2138,7 @@ export function parseSessionsFile(
       id: item.id,
       agentId: item.agentId as AgentId,
       acpSessionId: item.acpSessionId,
+      ...(item.ephemeralId === item.acpSessionId ? { ephemeralId: item.acpSessionId } : {}),
       projectPath: item.projectPath,
       ...(isString(item.drivePath) ? { drivePath: item.drivePath } : {}),
       ...(item.scratch === true ? { scratch: true as const } : {}),

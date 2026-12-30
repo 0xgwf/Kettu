@@ -38662,7 +38662,7 @@ describe('message & external ID isolation across carried forks, boundaries, and 
     const firstReply = sourceSnap.entries.find((e) => e.kind === 'agent')!
     expect(firstReply.id).toBe('m:step-0')
 
-    // Fork at the first reply -> triggers forkAntigravityCarried since forkAtMessage is false.
+    // Fork at the first reply -> triggers forkWithHistory since forkAtMessage is false.
     const forked = await sessions.fork(created.id, firstReply.id, 'same')
     expect(forked.parentId).toBeNull()
     const forkedBeforePrompt = await sessions.snapshot(forked.id)
@@ -46747,6 +46747,124 @@ describe('Codex lifecycle sync, root title protection, and OMP model fallback (#
       })
       expect(imported.title).toBeNull()
     } finally {
+      connection.close()
+      db.close()
+    }
+  })
+
+  it('keeps Codex routine history in Kettu across restarts without a native thread', async () => {
+    const server = new FakeAppServer()
+    server.on('thread/inject_items', () => ({}))
+    const connection = new CodexConnection(server.transport, {
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'codex' as const, init, connection }
+    const db = ThreadDb.open(path.join(dir, 'routine-history.db'), log)
+    const start = async () => {
+      const { sessions } = manager(
+        {},
+        {
+          threads: makeThreadStore(db),
+          agents: {
+            name: () => 'Codex',
+            signedIn: () => {},
+            status: () => ({ capabilities: init.capabilities, limits: [] }),
+            runtime: () => runtime,
+            ensureReady: async () => runtime,
+          },
+        },
+      )
+      await sessions.load()
+      return sessions
+    }
+    let sessions = await start()
+    const complete = async (id: string, n: number, ephemeral: boolean, answer?: string) => {
+      await vi.waitFor(() => expect(server.sent('turn/start')).toHaveLength(n))
+      expect(server.sent('thread/start')[n - 1]).toMatchObject({ ephemeral })
+      const threadId = server.sent('turn/start')[n - 1].threadId
+      const turnId = `turn-${n}`
+      server.notify('turn/started', { threadId, turn: codexTurn(turnId) })
+      if (answer) {
+        server.notify('item/completed', {
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: `answer-${n}`, text: answer },
+        })
+      }
+      server.notify('turn/completed', { threadId, turn: codexTurn(turnId, 'completed') })
+      await vi.waitFor(() => expect(sessions.summary(id).status).toBe('ready'))
+    }
+    try {
+      const { id } = await sessions.createRun({
+        agentId: 'codex',
+        projectPath: '/repo',
+        title: 'Daily check',
+        prompt: 'Check the build',
+        allowSubsessions: true,
+        options: {},
+        scope: { level: 'read', web: false },
+        mode: 'read-only',
+        routine: { routineId: 'r', runId: 'run', trigger: 'schedule', scheduledFor: 1 },
+      })
+      await complete(id, 1, true, 'Build passed')
+      expect(server.sent('thread/start')[0].sandbox).toBe('read-only')
+
+      const helper = await sessions.startFromTool(id, {
+        agentId: 'codex',
+        prompt: 'Review the build',
+        report: false,
+        options: {},
+      })
+      await complete(helper, 2, true)
+      sessions.shutdown()
+      await sessions.flush()
+
+      sessions = await start()
+      const saved = await sessions.open(id)
+      expect(JSON.stringify(saved.entries)).toContain('Build passed')
+      const fork = await sessions.fork(id, undefined, 'same')
+      expect(fork.origin).toBe('user')
+      expect(JSON.stringify((await sessions.open(fork.id)).entries)).toContain('Build passed')
+      expect(server.sent('thread/fork')).toEqual([])
+      await sessions.prompt(id, [{ type: 'text', text: 'Explain the result' }])
+      await complete(id, 3, true, 'All tests passed')
+      expect(server.sent('thread/resume')).toEqual([])
+      const history = JSON.stringify(server.sent('thread/inject_items'))
+      expect(history).toContain('Check the build')
+      expect(history).toContain('Build passed')
+      expect(history).not.toContain('Explain the result')
+
+      const prompt = (await sessions.snapshot(id)).entries.findLast((e) => e.kind === 'user')!
+      await sessions.rewind(id, prompt.id, [])
+      await sessions.prompt(id, [{ type: 'text', text: 'Explain briefly' }])
+      await complete(id, 4, true)
+      expect(server.sent('thread/revert')).toEqual([])
+      const edited = JSON.stringify(server.sent('thread/inject_items')[1])
+      expect(edited).toContain('Build passed')
+      expect(edited).not.toContain('All tests passed')
+
+      await sessions.archive(id)
+      await sessions.unarchive(id)
+      await sessions.delete(id)
+      for (const method of [
+        'thread/name/set',
+        'thread/archive',
+        'thread/unarchive',
+        'thread/delete',
+      ]) {
+        expect(server.sent(method), method).toEqual([])
+      }
+
+      // A fork the user starts is a regular session, even when its source was a routine.
+      await sessions.prompt(fork.id, [{ type: 'text', text: 'My follow-up' }])
+      await complete(fork.id, 5, false)
+    } finally {
+      sessions.shutdown()
+      await sessions.flush()
       connection.close()
       db.close()
     }
